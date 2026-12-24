@@ -194,12 +194,10 @@ type trapIsland struct {
 	l    label
 }
 
-// trapIslandCtxOffsetFromRSP is where a conditional-trap site stores the
-// execution context pointer for the island to reload: the word just below
-// the stack pointer (disp32 -16), which holds no live data and cannot be
-// overwritten between the site and the island (no call or push intervenes,
-// and signal handlers run on their own stack).
-const trapIslandCtxOffsetFromRSP uint32 = 0xffff_fff0
+// trapIslandCtxOffsetFromRBP is where a function with trap islands keeps the
+// execution context pointer for them: the prologue pushes it right below the
+// caller's RBP (disp32 -8), once per call rather than once per trap site.
+const trapIslandCtxOffsetFromRBP uint32 = 0xffff_fff8
 
 // getOrCreateTrapIsland returns the label of this function's shared trap
 // island for the given exit code, allocating it on first use. The island
@@ -521,7 +519,9 @@ func (m *machine) LowerInstr(instr *ssa.Instruction) {
 	case ssa.OpcodeStore, ssa.OpcodeIstore8, ssa.OpcodeIstore16, ssa.OpcodeIstore32:
 		m.lowerStore(instr)
 	case ssa.OpcodeIadd:
-		m.lowerAluRmiROp(instr, aluRmiROpcodeAdd)
+		if !m.tryLowerIaddToLEA(instr) {
+			m.lowerAluRmiROp(instr, aluRmiROpcodeAdd)
+		}
 	case ssa.OpcodeIsub:
 		m.lowerAluRmiROp(instr, aluRmiROpcodeSub)
 	case ssa.OpcodeImul:
@@ -1069,7 +1069,7 @@ func (m *machine) LowerInstr(instr *ssa.Instruction) {
 			// specific site.
 			m.lowerExitIfTrueWithCode(m.c.VRegOf(execCtx), c, code)
 		} else {
-			m.lowerExitIfTrueWithCodeShared(m.c.VRegOf(execCtx), c, code)
+			m.lowerExitIfTrueWithCodeShared(c, code)
 		}
 	case ssa.OpcodeLoad:
 		ptr, offset, typ := instr.LoadData()
@@ -1398,8 +1398,29 @@ func (m *machine) lowerXmmCmovAfterRegAlloc(i *instruction) {
 	jcc.asJmpIf(cond.invert(), newOperandLabel(end))
 }
 
+// zeroExtended returns true if the i32 value is defined by an instruction lowered to a 32-bit
+// operation, all of which clear the upper half of the destination register. Copies, spills and
+// reloads keep it that way.
+func zeroExtended(def backend.SSAValueDefinition) bool {
+	if !def.IsFromInstr() {
+		return false
+	}
+	switch def.Instr.Opcode() {
+	case ssa.OpcodeIadd, ssa.OpcodeIsub, ssa.OpcodeImul, ssa.OpcodeBand, ssa.OpcodeBor, ssa.OpcodeBxor,
+		ssa.OpcodeIshl, ssa.OpcodeUshr, ssa.OpcodeSshr, ssa.OpcodeIreduce, ssa.OpcodeIcmp:
+		return true
+	default:
+		return false
+	}
+}
+
 func (m *machine) lowerExtend(_arg, ret ssa.Value, from, to byte, signed bool) {
 	rd0 := m.c.VRegOf(ret)
+	if argDef := m.c.ValueDefinition(_arg); from == 32 && to == 64 && !signed && zeroExtended(argDef) {
+		src := m.getOperand_Reg(argDef)
+		m.copyTo(src.reg(), rd0)
+		return
+	}
 	arg := m.getOperand_Mem_Reg(m.c.ValueDefinition(_arg))
 
 	rd := m.c.AllocateVReg(ret.Type())
@@ -1652,24 +1673,17 @@ func (m *machine) lowerExitIfTrueWithCode(execCtx regalloc.VReg, cond ssa.Value,
 // path falls through (the branch is taken only when trapping), and the
 // island is materialized once, after register allocation, by
 // emitTrapIslands.
-func (m *machine) lowerExitIfTrueWithCodeShared(execCtx regalloc.VReg, cond ssa.Value, code wazevoapi.ExitCode) {
+//
+// The site doesn't mention the execution context: the island reloads it from
+// the slot the prologue saved it to (see trapIslandCtxOffsetFromRBP), so it
+// needn't stay in a register for the traps' sake.
+func (m *machine) lowerExitIfTrueWithCodeShared(cond ssa.Value, code wazevoapi.ExitCode) {
 	condDef := m.c.ValueDefinition(cond)
 	if !m.c.MatchInstr(condDef, ssa.OpcodeIcmp) {
 		panic("TODO: ExitIfTrue must come after Icmp at the moment: " + condDef.Instr.Opcode().String())
 	}
 	cvalInstr := condDef.Instr
 	cvalInstr.MarkLowered()
-
-	// The island runs after register allocation and needs the execution
-	// context in a known location; unlike arm64 there is no reserved scratch
-	// register, so it is handed over through the word just below the stack
-	// pointer (see trapIslandCtxOffsetFromRSP).
-	store := m.allocateInstr().asMovRM(
-		execCtx,
-		newOperandMem(m.newAmodeImmReg(trapIslandCtxOffsetFromRSP, rspVReg)),
-		8,
-	)
-	m.insert(store)
 
 	x, y, c := cvalInstr.IcmpData()
 	xx, yy := m.c.ValueDefinition(x), m.c.ValueDefinition(y)
@@ -1766,6 +1780,27 @@ func (m *machine) lowerExitWithCode(execCtx regalloc.VReg, code wazevoapi.ExitCo
 	continuation, afterLabel := m.allocateBrTarget()
 	m.insert(continuation)
 	return afterLabel
+}
+
+// tryLowerIaddToLEA lowers a 64-bit addition of an imm32 to LEA, which leaves its source
+// intact, so unlike ADD it needs no copy of it.
+func (m *machine) tryLowerIaddToLEA(si *ssa.Instruction) bool {
+	x, y := si.Arg2()
+	if x.Type() != ssa.TypeI64 {
+		return false
+	}
+	yDef := m.c.ValueDefinition(y)
+	if !yDef.IsFromInstr() || !yDef.Instr.Constant() {
+		return false
+	}
+	imm, ok := asImm32(yDef.Instr.ConstantVal(), false)
+	if !ok {
+		return false
+	}
+	yDef.Instr.MarkLowered()
+	base := m.getOperand_Reg(m.c.ValueDefinition(x))
+	m.insert(m.allocateInstr().asLEA(newOperandMem(m.newAmodeImmReg(imm, base.reg())), m.c.VRegOf(si.Return())))
+	return true
 }
 
 func (m *machine) lowerAluRmiROp(si *ssa.Instruction, op aluRmiROpcode) {
@@ -2454,6 +2489,7 @@ func (m *machine) requiredStackSize() int64 {
 	return m.maxRequiredStackSizeForCalls +
 		m.frameSize() +
 		16 + // Need for stack checking.
+		16 + // The execution context saved for the trap islands, if any (aligned).
 		16 // return address and the caller RBP.
 }
 

@@ -17,8 +17,8 @@ func (m *machine) PostRegAlloc() {
 // lowerExitIfTrueWithCodeShared at the end of the function body. Islands are
 // only ever branched to (never fallen into) and never return, so they can be
 // emitted after register allocation using real registers only: the execution
-// context is reloaded from the stack slot written at the trap site, into
-// RAX, and RBP serves as scratch — both are dead on a path that exits the
+// context is reloaded from the slot the prologue pushed it to, into RAX,
+// and RBP serves as scratch — both are dead on a path that exits the
 // function (the original RBP is stored for unwinding before it is
 // clobbered).
 func (m *machine) emitTrapIslands() {
@@ -40,9 +40,9 @@ func (m *machine) emitTrapIslands() {
 		pos.begin, pos.end = nop, nop
 		cur = linkInstr(cur, nop)
 
-		// Reload the execution context stored by the trap site.
+		// Reload the execution context saved by the prologue.
 		reload := m.allocateInstr().asMov64MR(
-			newOperandMem(m.newAmodeImmReg(trapIslandCtxOffsetFromRSP, rspVReg)),
+			newOperandMem(m.newAmodeImmRBPReg(trapIslandCtxOffsetFromRBP)),
 			raxVReg,
 		)
 		cur = linkInstr(cur, reload)
@@ -137,6 +137,13 @@ func (m *machine) setupPrologue() {
 	//                                               |   clobbered 0   |
 	//                                               +-----------------+ <----- RSP
 	//
+	if len(m.trapIslands) > 0 {
+		// Save the execution context, still in the first argument register, for the trap
+		// islands (trapIslandCtxOffsetFromRBP). The epilogue restores RSP from RBP, which
+		// drops the slot.
+		cur = linkInstr(cur, m.allocateInstr().asPush64(newOperandReg(raxVReg)))
+	}
+
 	if regs := m.clobberedRegs; len(regs) > 0 {
 		for i := range regs {
 			r := regs[len(regs)-1-i] // Reverse order.

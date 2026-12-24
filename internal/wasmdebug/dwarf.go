@@ -29,6 +29,11 @@ type line struct {
 
 // ParseDWARFLines returns DWARFLines for the given DWARF custom sections.
 func ParseDWARFLines(abbrev, info, line, ranges, str []byte) *DWARFLines {
+	if len(info) == 0 {
+		// No DWARF in the binary. A non-nil result would make the compiler track source
+		// offsets, and pay for them at every trap site, with nothing to resolve them against.
+		return nil
+	}
 	d, _ := dwarf.New(abbrev, nil, nil, info, line, nil, ranges, str)
 	return NewDWARFLines(d)
 }
