@@ -14,22 +14,6 @@ import (
 	"github.com/tetratelabs/wazero/internal/wasm"
 )
 
-// interruptCheckInterval is the number of termination checks (loop back-edges and function
-// entries) between two unconditional exits to Go code when ensureTermination is enabled. See
-// insertTerminationCheck: the exit is
-// there to be a safepoint, not to check anything, since the Closed test on every check
-// already handles interruption. So the interval trades throughput against how long the rest
-// of the process waits on a spinning module -- a stop-the-world GC in particular, which has
-// to meet every wasm goroutine several times before it can finish, and so waits for rather
-// more than one interval.
-//
-// 256 is the largest value that leaves GC pauses and scheduler latency no worse than exiting
-// on every back-edge, which is what this replaces. Throughput is already flat by here, so
-// raising it buys nothing and costs pauses; re-measure both before changing it.
-//
-// Must be a power of two: the lowering tests interruptCheckInterval-1 as a bit mask.
-const interruptCheckInterval uint64 = 1 << 8
-
 type (
 	// loweringState is used to keep the state of lowering.
 	loweringState struct {
@@ -222,7 +206,11 @@ func (c *Compiler) lowerBody(entryBlk ssa.BasicBlock) {
 		// emitted first.
 		builder.SetCurrentSourceOffset(ssa.SourceOffsetUnknown)
 		if c.loweringState.calls {
-			c.insertTerminationCheck()
+			moduleClosedSlow, notClosed := c.emitModuleClosedTest()
+			builder.SetCurrentBlock(moduleClosedSlow)
+			c.emitCheckModuleExitCodeCall(notClosed)
+			builder.Seal(notClosed)
+			builder.SetCurrentBlock(notClosed)
 		}
 		builder.AllocateInstruction().AsJump(ssa.ValuesNil, bodyBlk).Insert(builder)
 		builder.Seal(bodyBlk)
@@ -1464,7 +1452,9 @@ func (c *Compiler) lowerCurrentOpcode() {
 		c.switchTo(originalLen, loopHeader)
 
 		if c.ensureTermination {
-			c.insertTerminationCheck()
+			// The slow block is left empty here and filled in at the loop's End. The body
+			// block stays unsealed until then too, since that is the slow path's way back in.
+			_, _ = c.emitModuleClosedTest()
 		}
 	case wasm.OpcodeIf:
 		bt := c.readBlockType()
@@ -1568,6 +1558,21 @@ func (c *Compiler) lowerCurrentOpcode() {
 		case controlFrameKindFunction:
 			break // This is the very end of function.
 		case controlFrameKindLoop:
+			if c.ensureTermination {
+				// The slow check body is emitted at the loop's end, rather than the more obvious location
+				// when processing the loop header, because block layout follows the instruction order. This
+				// matters on benchmarks: both amd64 and arm64 predict a forward branch is not taken until
+				// there is a branch prediction history, so making the rare path (module closed) the forward
+				// branch instead of the loop body being a forward branch provides a measurable speedup.
+
+				// when we emitted the fast path closed check, we created two successors of the loop header:
+				// the slow path check and the loop body, in that order
+				moduleClosedSlow, loopBody := ctrl.blk.Succ(0), ctrl.blk.Succ(1)
+
+				c.ssaBuilder.SetCurrentBlock(moduleClosedSlow)
+				c.emitCheckModuleExitCodeCall(loopBody)
+				c.ssaBuilder.Seal(loopBody)
+			}
 			// Loop header block can be reached from any br/br_table contained in the loop,
 			// so now that we've reached End of it, we can seal it.
 			builder.Seal(ctrl.blk)
@@ -5021,19 +5026,18 @@ func (c *Compiler) readMemArg() (align, offset uint32) {
 	return align, offset
 }
 
-// insertTerminationCheck emits the ensureTermination check into the current block and leaves
-// the builder in the block that follows it. It goes wherever compiled code can otherwise run
-// unboundedly: at every loop header and at the entry of every function that makes calls.
-func (c *Compiler) insertTerminationCheck() {
+// emitModuleClosedTest emits the cheap inline module-closed test into the current block.
+func (c *Compiler) emitModuleClosedTest() (moduleClosedSlow, notClosed ssa.BasicBlock) {
 	builder := c.ssaBuilder
 
-	// Test the module's closed state inline, and exit to the host only when it
-	// is set. What the checkModuleExitCode trampoline goes to Go to fetch is a
-	// single word (wasm.ModuleInstance.Closed, whose address the call engine puts
-	// in the execution context), so read it here and keep the trampoline call on
-	// the cold path. Exiting from native code on every check is what makes
-	// ensureTermination cost multiples on loop-heavy modules; the check itself is
-	// a load and a well-predicted branch.
+	// Load moduleClosedPtr from execCtx, then load the ModuleInstance.Closed it points to. If
+	// zero, fall through. If non-zero (set by the cancellation watchdog OR by an explicit
+	// module.Close from another goroutine), branch to a slow block that re-enters Go via the
+	// checkModuleExitCode trampoline.
+	//
+	// Neither load needs atomic semantics. The pointer is written once at callEngine setup; the
+	// flag is a single aligned word that only ever goes from zero to non-zero, so the worst a
+	// racing close can cost is being noticed one check later.
 	closedPtr := builder.AllocateInstruction().
 		AsLoad(c.execCtxPtrValue,
 			wazevoapi.ExecutionContextOffsetModuleClosedPtr.U32(),
@@ -5042,63 +5046,39 @@ func (c *Compiler) insertTerminationCheck() {
 	closed := builder.AllocateInstruction().
 		AsLoad(closedPtr, 0, ssa.TypeI64).Insert(builder).Return()
 
-	checkBlk, counterBlk, afterBlk :=
-		builder.AllocateBasicBlock(), builder.AllocateBasicBlock(), builder.AllocateBasicBlock()
+	zero := builder.AllocateInstruction().AsIconst64(0).Insert(builder).Return()
+	closedNonZero := builder.AllocateInstruction().
+		AsIcmp(closed, zero, ssa.IntegerCmpCondNotEqual).Insert(builder).Return()
 
-	builder.AllocateInstruction().AsBrnz(closed, ssa.ValuesNil, checkBlk).Insert(builder)
-	builder.AllocateInstruction().AsJump(ssa.ValuesNil, counterBlk).Insert(builder)
-
-	// The Closed test above is prompt, but conditional: it exits to Go only when
-	// the module was actually closed. That cannot be the only exit from native
-	// code, because the Go runtime cannot asynchronously preempt a goroutine
-	// executing wazevo-generated machine code. A spinning module would then never
-	// reach a safepoint, and a stop-the-world GC would livelock on it, freezing
-	// the goroutine that would deliver the close. So also exit to Go
-	// unconditionally every interruptCheckInterval checks: when Closed is
-	// clear the trampoline returns immediately, and the round trip through Go
-	// code is itself the safepoint.
-	//
-	// The counter lives in its own block so that each test stays a single fused
-	// compare-and-branch: LowerConditionalBranch only folds a comparison into the
-	// branch when it is the branch's direct operand, so combining the two tests
-	// into one condition would instead materialize both through cset/setcc.
-	builder.SetCurrentBlock(counterBlk)
-	counter := builder.AllocateInstruction().
-		AsLoad(c.execCtxPtrValue,
-			wazevoapi.ExecutionContextOffsetInterruptCounter.U32(),
-			ssa.TypeI64,
-		).Insert(builder).Return()
-	one := builder.AllocateInstruction().AsIconst64(1).Insert(builder).Return()
-	next := builder.AllocateInstruction().AsIadd(counter, one).Insert(builder).Return()
+	moduleClosedSlow, notClosed = builder.AllocateBasicBlock(), builder.AllocateBasicBlock()
 	builder.AllocateInstruction().
-		AsStore(ssa.OpcodeStore, next, c.execCtxPtrValue,
-			wazevoapi.ExecutionContextOffsetInterruptCounter.U32()).
+		AsBrnz(closedNonZero, ssa.ValuesNil, moduleClosedSlow).
 		Insert(builder)
-	maskVal := builder.AllocateInstruction().
-		AsIconst64(interruptCheckInterval - 1).Insert(builder).Return()
-	masked := builder.AllocateInstruction().AsBand(next, maskVal).Insert(builder).Return()
-	brz := builder.AllocateInstruction()
-	brz.AsBrz(masked, ssa.ValuesNil, checkBlk)
-	brz.Insert(builder)
-	builder.AllocateInstruction().AsJump(ssa.ValuesNil, afterBlk).Insert(builder)
-	builder.Seal(counterBlk)
+	c.insertJumpToBlock(ssa.ValuesNil, notClosed)
 
-	builder.SetCurrentBlock(checkBlk)
+	// This branch is the slow block's only way in, so it is already complete. notClosed is
+	// not: the caller decides whether the slow path rejoins it.
+	builder.Seal(moduleClosedSlow)
+
+	builder.SetCurrentBlock(notClosed)
+	return
+}
+
+// emitCheckModuleExitCodeCall calls the trampoline that re-enters Go to perform the full,
+// atomic check for module closed. It normally panics with the exit error and never comes back.
+func (c *Compiler) emitCheckModuleExitCodeCall(target ssa.BasicBlock) {
+	builder := c.ssaBuilder
+
 	checkModuleExitCodePtr := builder.AllocateInstruction().
 		AsLoad(c.execCtxPtrValue,
 			wazevoapi.ExecutionContextOffsetCheckModuleExitCodeTrampolineAddress.U32(),
 			ssa.TypeI64,
 		).Insert(builder).Return()
-
-	args := c.allocateVarLengthValues(1, c.execCtxPtrValue)
 	builder.AllocateInstruction().
-		AsCallIndirect(checkModuleExitCodePtr, &c.checkModuleExitCodeSig, args).
+		AsCallIndirect(checkModuleExitCodePtr, &c.checkModuleExitCodeSig,
+			c.allocateVarLengthValues(1, c.execCtxPtrValue)).
 		Insert(builder)
-	builder.AllocateInstruction().AsJump(ssa.ValuesNil, afterBlk).Insert(builder)
-
-	builder.Seal(checkBlk)
-	builder.SetCurrentBlock(afterBlk)
-	builder.Seal(afterBlk)
+	c.insertJumpToBlock(ssa.ValuesNil, target)
 }
 
 // insertJumpToBlock inserts a jump instruction to the given block in the current block.

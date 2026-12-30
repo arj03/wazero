@@ -53,6 +53,7 @@ var tests = map[string]testCase{
 	"un-signed extend global":                                          {f: testGlobalExtend},
 	"user-defined primitive in host func":                              {f: testUserDefinedPrimitiveHostFunc},
 	"ensures invocations terminate on module close":                    {f: testEnsureTerminationOnClose},
+	"interrupted call unwinds to listeners":                            {f: testEnsureTerminationUnwinds},
 	"call host function indirectly":                                    {f: callHostFunctionIndirect},
 	"lookup function":                                                  {f: testLookupFunction},
 	"memory grow in recursive call":                                    {f: testMemoryGrowInRecursiveCall},
@@ -132,6 +133,37 @@ var (
 	hugeCallStackUnwind []byte
 )
 
+// testEnsureTerminationUnwinds checks that a call which is interrupted unwinds through every
+// frame it was in, by the listeners told that their function was aborted.
+func testEnsureTerminationUnwinds(t *testing.T, r wazero.Runtime) {
+	defer r.Close(testCtx)
+
+	bin := binaryencoding.EncodeModule(&wasm.Module{
+		TypeSection:     []wasm.FunctionType{{}},
+		FunctionSection: []wasm.Index{0, 0},
+		ExportSection:   []wasm.Export{{Name: "run", Type: wasm.ExternTypeFunc, Index: 0}},
+		CodeSection: []wasm.Code{
+			{Body: []byte{wasm.OpcodeCall, 1, wasm.OpcodeEnd}},
+			{Body: []byte{wasm.OpcodeLoop, 0x40, wasm.OpcodeBr, 0, wasm.OpcodeEnd, wasm.OpcodeEnd}},
+		},
+	})
+
+	var aborted []wasm.Index
+	ctx := experimental.WithFunctionListenerFactory(testCtx, &fnListener{
+		abortFn: func(_ context.Context, _ api.Module, def api.FunctionDefinition, _ any) {
+			aborted = append(aborted, def.Index())
+		},
+	})
+	mod, err := r.Instantiate(ctx, bin)
+	require.NoError(t, err)
+
+	callCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	_, err = mod.ExportedFunction("run").Call(callCtx)
+	require.EqualError(t, err, "module closed with context deadline exceeded")
+	require.Equal(t, []wasm.Index{1, 0}, aborted)
+}
+
 func testEnsureTerminationOnClose(t *testing.T, r wazero.Runtime) {
 	compiled, err := r.CompileModule(context.Background(), infiniteLoopWasm)
 	require.NoError(t, err)
@@ -175,6 +207,31 @@ func testEnsureTerminationOnClose(t *testing.T, r wazero.Runtime) {
 		require.Contains(t, err.Error(), "module closed with context deadline exceeded")
 	})
 
+	// A collection has to stop every goroutine, and Go cannot preempt native code, so a
+	// spinning module must not be something the collector waits for.
+	t.Run("garbage collection while running", func(t *testing.T) {
+		_, infinite := newInfiniteLoopFn(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		done := make(chan error, 1)
+		go func() {
+			_, callErr := infinite.Call(ctx)
+			done <- callErr
+		}()
+		time.Sleep(50 * time.Millisecond) // Let the loop start.
+
+		runtime.GC()
+
+		select {
+		case callErr := <-done:
+			t.Fatalf("returned before it was canceled: %v", callErr)
+		default:
+		}
+		cancel()
+		require.Contains(t, (<-done).Error(), "module closed with context canceled")
+	})
+
 	t.Run("explicit close of module", func(t *testing.T) {
 		module, infinite := newInfiniteLoopFn(t)
 		go func() {
@@ -184,6 +241,29 @@ func testEnsureTerminationOnClose(t *testing.T, r wazero.Runtime) {
 		_, err = infinite.Call(context.Background())
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "module closed with exit_code(2)")
+	})
+
+	// Verifies cancellation propagates even when the wasm goroutine is the only
+	// thing on the only P. This is the worst case: under GOMAXPROCS=1, with a
+	// pure tight wasm loop, the wasm goroutine must voluntarily release the P
+	// (via runtime.entersyscall around the native-code segment, on wazevo) so
+	// that the watchdog goroutine can run and set ModuleInstance.Closed.
+	// Without that, no other goroutine could fire to mark the call canceled,
+	// and the call would hang.
+	t.Run("context cancel under GOMAXPROCS=1", func(t *testing.T) {
+		_, infinite := newInfiniteLoopFn(t)
+
+		prev := runtime.GOMAXPROCS(1)
+		t.Cleanup(func() { runtime.GOMAXPROCS(prev) })
+
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			time.Sleep(50 * time.Millisecond)
+			cancel()
+		}()
+		_, err = infinite.Call(ctx)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "module closed with context canceled")
 	})
 }
 

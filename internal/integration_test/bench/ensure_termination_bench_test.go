@@ -1,11 +1,8 @@
 package bench
 
 // What WithCloseOnContextDone costs a loop-heavy module: the same wasm, on a runtime with
-// ensureTermination off and on. With it on, each loop back-edge tests the module's Closed
-// word inline and also bumps a counter that forces an exit to Go every Nth back-edge
-// (the exit is a GC safepoint: Go cannot asynchronously preempt goroutines running
-// generated machine code), so a module whose work IS a loop pays the loads and branches
-// on every iteration but rarely exits.
+// ensureTermination off and on. With it on, each loop header tests the module's Closed word
+// inline, so a module whose work IS a loop pays two loads and a branch on every iteration.
 //
 //	go test -bench BenchmarkEnsureTermination -benchtime 2s -count 5 ./internal/integration_test/bench/
 
