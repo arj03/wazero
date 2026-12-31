@@ -117,6 +117,11 @@ type (
 		// should not be used across the blocks as it becomes invalid. To check the validity, use lastUseUpdatedAtBlockID.
 		lastUse                 programCounter
 		lastUseUpdatedAtBlockID int32
+		// usedAt is the last use of this value inside the block usedIn, kept for a value that also lives out of it.
+		usedAt programCounter
+		usedIn int32
+		// uses is how many instructions use this value, to keep the busiest ones in registers.
+		uses int32
 		// spilled is true if this value is spilled i.e. the value is reload from the stack somewhere in the program.
 		//
 		// Note that this field is used during liveness analysis for different purpose. This is used to determine the
@@ -209,6 +214,7 @@ func resetVrState[I Instr, B Block[I], F Function[I, B]](vs *vrState[I, B, F]) {
 	vs.defBlk = nilBlk
 	vs.spilled = false
 	vs.lastUse = -1
+	vs.uses = 0
 	vs.lastUseUpdatedAtBlockID = -1
 	vs.lca = nilBlk
 	vs.isPhi = false
@@ -263,7 +269,7 @@ func (vs *vrState[I, B, F]) recordReload(f F, blk B) {
 	}
 }
 
-func (a *Allocator[I, B, F]) findOrSpillAllocatable(s *state[I, B, F], allocatable []RealReg, forbiddenMask RegSet, preferred RealReg) (r RealReg) {
+func (a *Allocator[I, B, F]) findOrSpillAllocatable(s *state[I, B, F], allocatable []RealReg, forbiddenMask RegSet, preferred RealReg, pc programCounter) (r RealReg) {
 	r = RealRegInvalid
 	// First, check if the preferredMask has any allocatable register.
 	if preferred != RealRegInvalid && !forbiddenMask.has(preferred) && !s.regsInUse.has(preferred) {
@@ -272,6 +278,7 @@ func (a *Allocator[I, B, F]) findOrSpillAllocatable(s *state[I, B, F], allocatab
 
 	var lastUseAt programCounter
 	var spillVReg VReg
+	var uses int32 // Of the best candidate.
 	for _, candidateReal := range allocatable {
 		if forbiddenMask.has(candidateReal) {
 			continue
@@ -293,9 +300,16 @@ func (a *Allocator[I, B, F]) findOrSpillAllocatable(s *state[I, B, F], allocatab
 
 		isPreferred := candidateReal == preferred
 
+		last := using.lastUse
+		if last == programCounterLiveOut && using.usedIn == s.currentBlockID && using.usedAt > pc {
+			// It lives out of the block but is needed in it again first.
+			last = using.usedAt
+		}
 		// last == -1 means the value won't be used anymore.
-		if last := using.lastUse; r == RealRegInvalid || isPreferred || last == -1 || (lastUseAt != -1 && last > lastUseAt) {
+		if r == RealRegInvalid || isPreferred || last == -1 || (lastUseAt != -1 && last > lastUseAt) ||
+			(last == lastUseAt && using.uses < uses) {
 			lastUseAt = last
+			uses = using.uses
 			r = candidateReal
 			spillVReg = using.v
 			if isPreferred {
@@ -453,6 +467,7 @@ func (a *Allocator[I, B, F]) livenessAnalysis(f F) {
 			for _, use = range instr.Uses(&a.vs) {
 				if !use.IsRealReg() {
 					st := s.getOrAllocateVRegState(use)
+					st.uses++
 					// Note: We use .spilled field to store the flag.
 					if st.spilled != flagLive { //nolint:gosimple
 						st.spilled = flagLive
@@ -667,6 +682,7 @@ func (a *Allocator[I, B, F]) allocBlock(f F, blk B) {
 			useState = s.getVRegState(use.ID())
 			if !use.IsRealReg() {
 				useState.lastUse = pc
+				useState.usedAt, useState.usedIn = pc, bID
 			}
 		}
 
@@ -766,7 +782,7 @@ func (a *Allocator[I, B, F]) allocBlock(f F, blk B) {
 				if r == RealRegInvalid {
 					r = a.findOrSpillAllocatable(s, a.regInfo.AllocatableRegisters[use.RegType()], currentUsedSet,
 						// Prefer the desired register if it's available.
-						vs.desiredLoc.realReg())
+						vs.desiredLoc.realReg(), pc)
 					vs.recordReload(f, blk)
 					f.ReloadRegisterBefore(use.SetRealReg(r), instr)
 					s.useRealReg(r, vs)
@@ -867,7 +883,7 @@ func (a *Allocator[I, B, F]) allocBlock(f F, blk B) {
 					}
 					if r == RealRegInvalid {
 						typ := def.RegType()
-						r = a.findOrSpillAllocatable(s, a.regInfo.AllocatableRegisters[typ], RegSet(0), RealRegInvalid)
+						r = a.findOrSpillAllocatable(s, a.regInfo.AllocatableRegisters[typ], RegSet(0), RealRegInvalid, pc)
 					}
 					s.useRealReg(r, vState)
 				}
