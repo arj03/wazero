@@ -319,6 +319,10 @@ func (m *machine) SetCompiler(ctx backend.Compiler) {
 	m.regAllocFn.ssaB = ctx.SSABuilder()
 }
 
+// insert queues an instruction. Not inlined: a copy of the append at every call site grows
+// the binary for no measurable gain in compile time.
+//
+//go:noinline
 func (m *machine) insert(i *instruction) {
 	m.pendingInstructions = append(m.pendingInstructions, i)
 }
@@ -339,7 +343,10 @@ func (m *machine) allocateBrTarget() (nop *instruction, l label) {
 	return
 }
 
-// allocateInstr allocates an instruction.
+// allocateInstr allocates an instruction. Not inlined: a copy at every call site grows the
+// binary for no measurable gain in compile time.
+//
+//go:noinline
 func (m *machine) allocateInstr() *instruction {
 	instr := m.instrPool.Allocate()
 	if !m.regAllocStarted {

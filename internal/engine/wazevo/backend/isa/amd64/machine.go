@@ -2424,7 +2424,10 @@ func (m *machine) lowerFcmpToFlags(instr *ssa.Instruction) (f1, f2 cond, and boo
 	return
 }
 
-// allocateInstr allocates an instruction.
+// allocateInstr allocates an instruction. Not inlined: a copy at every call site grows the
+// binary for no measurable gain in compile time.
+//
+//go:noinline
 func (m *machine) allocateInstr() *instruction {
 	instr := m.instrPool.Allocate()
 	if !m.regAllocStarted {
@@ -2439,6 +2442,10 @@ func (m *machine) allocateNop() *instruction {
 	return instr
 }
 
+// insert queues an instruction. Not inlined: a copy of the append at every call site grows
+// the binary for no measurable gain in compile time.
+//
+//go:noinline
 func (m *machine) insert(i *instruction) {
 	m.pendingInstructions = append(m.pendingInstructions, i)
 }

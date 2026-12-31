@@ -124,6 +124,10 @@ func (l *loweringState) pop() (ret ssa.Value) {
 	return
 }
 
+// push pushes a value. Not inlined: a copy of the append at every call site grows the binary
+// for no measurable gain in compile time.
+//
+//go:noinline
 func (l *loweringState) push(ret ssa.Value) {
 	l.values = append(l.values, ret)
 }
