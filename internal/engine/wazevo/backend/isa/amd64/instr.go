@@ -122,7 +122,7 @@ func (i *instruction) String() string {
 	case mov64MR:
 		return fmt.Sprintf("movq %s, %s", i.op1.format(true), i.op2.format(true))
 	case lea:
-		return fmt.Sprintf("lea %s, %s", i.op1.format(true), i.op2.format(true))
+		return fmt.Sprintf("lea %s, %s", i.op1.format(true), i.op2.format(!i.b1))
 	case movsxRmR:
 		return fmt.Sprintf("movsx.%s %s, %s", extMode(i.u1), i.op1.format(true), i.op2.format(true))
 	case movRM:
@@ -1165,6 +1165,7 @@ func (i *instruction) jmpLabel() label {
 	}
 }
 
+// asLEA stores the address of target in rd, or with b1 set the lower half of it, clearing the upper.
 func (i *instruction) asLEA(target operand, rd regalloc.VReg) *instruction {
 	i.kind = lea
 	i.op1 = target

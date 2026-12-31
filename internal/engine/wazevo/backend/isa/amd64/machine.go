@@ -523,7 +523,9 @@ func (m *machine) LowerInstr(instr *ssa.Instruction) {
 			m.lowerAluRmiROp(instr, aluRmiROpcodeAdd)
 		}
 	case ssa.OpcodeIsub:
-		m.lowerAluRmiROp(instr, aluRmiROpcodeSub)
+		if !m.tryLowerIaddToLEA(instr) {
+			m.lowerAluRmiROp(instr, aluRmiROpcodeSub)
+		}
 	case ssa.OpcodeImul:
 		m.lowerAluRmiROp(instr, aluRmiROpcodeMul)
 	case ssa.OpcodeSdiv, ssa.OpcodeUdiv, ssa.OpcodeSrem, ssa.OpcodeUrem:
@@ -1786,24 +1788,31 @@ func (m *machine) lowerExitWithCode(execCtx regalloc.VReg, code wazevoapi.ExitCo
 	return afterLabel
 }
 
-// tryLowerIaddToLEA lowers a 64-bit addition of an imm32 to LEA, which leaves its source
-// intact, so unlike ADD it needs no copy of it.
+// tryLowerIaddToLEA lowers the addition or subtraction of an imm32 to LEA, which leaves its source
+// intact, so unlike ADD and SUB it needs no copy of it.
 func (m *machine) tryLowerIaddToLEA(si *ssa.Instruction) bool {
 	x, y := si.Arg2()
-	if x.Type() != ssa.TypeI64 {
-		return false
-	}
 	yDef := m.c.ValueDefinition(y)
 	if !yDef.IsFromInstr() || !yDef.Instr.Constant() {
 		return false
 	}
-	imm, ok := asImm32(yDef.Instr.ConstantVal(), false)
-	if !ok {
-		return false
+	c := yDef.Instr.ConstantVal()
+	if si.Opcode() == ssa.OpcodeIsub {
+		c = -c
+	}
+	_64 := x.Type() == ssa.TypeI64
+	imm := uint32(c)
+	if _64 {
+		var ok bool
+		if imm, ok = asImm32(c, false); !ok {
+			return false
+		}
 	}
 	yDef.Instr.MarkLowered()
 	base := m.getOperand_Reg(m.c.ValueDefinition(x))
-	m.insert(m.allocateInstr().asLEA(newOperandMem(m.newAmodeImmReg(imm, base.reg())), m.c.VRegOf(si.Return())))
+	lea := m.allocateInstr().asLEA(newOperandMem(m.newAmodeImmReg(imm, base.reg())), m.c.VRegOf(si.Return()))
+	lea.b1 = !_64
+	m.insert(lea)
 	return true
 }
 

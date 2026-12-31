@@ -708,6 +708,9 @@ func (i *instruction) encode(c backend.Compiler) (needsLabelResolution bool) {
 		switch i.op1.kind {
 		case operandKindMem:
 			a := i.op1.addressMode()
+			if i.b1 {
+				rex = rex.clearW()
+			}
 			encodeRegMem(c, legacyPrefixesNone, opcode, opcodeNum, dst, a, rex)
 		case operandKindLabel:
 			needsLabelResolution = true

@@ -2052,7 +2052,7 @@ L3 (SSA Block: blk3):
 	popq %rbp
 	ret
 L5 (SSA Block: blk5):
-	sub $1, %ecx
+	lea -1(%rcx), %ecx
 	add %esi, %edi
 	mov.l %rdi, (%rsp)
 	movl %esi, %edi
