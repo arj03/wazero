@@ -50,6 +50,29 @@ func NewHostModule(
 	exportNames []string,
 	nameToHostFunc map[string]*HostFunc,
 	enabledFeatures api.CoreFeatures,
+) (*Module, error) {
+	return newHostModule(moduleName, exportNames, nameToHostFunc, enabledFeatures, parseGoReflectFunc)
+}
+
+// NewHostModuleNoReflect is NewHostModule for functions that all have their types already. It is
+// separate so that a program without plain Go functions does not link reflection.
+func NewHostModuleNoReflect(
+	moduleName string,
+	exportNames []string,
+	nameToHostFunc map[string]*HostFunc,
+	enabledFeatures api.CoreFeatures,
+) (*Module, error) {
+	return newHostModule(moduleName, exportNames, nameToHostFunc, enabledFeatures, nil)
+}
+
+type goFuncParser func(fn interface{}) (params, results []ValueType, code Code, err error)
+
+func newHostModule(
+	moduleName string,
+	exportNames []string,
+	nameToHostFunc map[string]*HostFunc,
+	enabledFeatures api.CoreFeatures,
+	parse goFuncParser,
 ) (m *Module, err error) {
 	if moduleName != "" {
 		m = &Module{NameSection: &NameSection{ModuleName: moduleName}}
@@ -60,7 +83,7 @@ func NewHostModule(
 	if exportCount := uint32(len(nameToHostFunc)); exportCount > 0 {
 		m.ExportSection = make([]Export, 0, exportCount)
 		m.Exports = make(map[string]*Export, exportCount)
-		if err = addFuncs(m, exportNames, nameToHostFunc, enabledFeatures); err != nil {
+		if err = addFuncs(m, exportNames, nameToHostFunc, enabledFeatures, parse); err != nil {
 			return
 		}
 	}
@@ -81,6 +104,7 @@ func addFuncs(
 	exportNames []string,
 	nameToHostFunc map[string]*HostFunc,
 	enabledFeatures api.CoreFeatures,
+	parse goFuncParser,
 ) (err error) {
 	if m.NameSection == nil {
 		m.NameSection = &NameSection{}
@@ -98,7 +122,7 @@ func addFuncs(
 		}
 
 		// Resolve the code using reflection
-		hf.ParamTypes, hf.ResultTypes, hf.Code, err = parseGoReflectFunc(hf.Code.GoFunc)
+		hf.ParamTypes, hf.ResultTypes, hf.Code, err = parse(hf.Code.GoFunc)
 		if err != nil {
 			return fmt.Errorf("func[%s.%s] %w", moduleName, k, err)
 		}

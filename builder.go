@@ -221,6 +221,8 @@ type hostModuleBuilder struct {
 	moduleName     string
 	exportNames    []string
 	nameToHostFunc map[string]*wasm.HostFunc
+	// newModule is wasm.NewHostModule once WithFunc is used.
+	newModule func(string, []string, map[string]*wasm.HostFunc, api.CoreFeatures) (*wasm.Module, error)
 }
 
 // NewHostModuleBuilder implements Runtime.NewHostModuleBuilder
@@ -229,6 +231,7 @@ func (r *runtime) NewHostModuleBuilder(moduleName string) HostModuleBuilder {
 		r:              r,
 		moduleName:     moduleName,
 		nameToHostFunc: map[string]*wasm.HostFunc{},
+		newModule:      wasm.NewHostModuleNoReflect,
 	}
 }
 
@@ -256,6 +259,7 @@ func (h *hostFunctionBuilder) WithGoModuleFunction(fn api.GoModuleFunction, para
 // WithFunc implements HostFunctionBuilder.WithFunc
 func (h *hostFunctionBuilder) WithFunc(fn interface{}) HostFunctionBuilder {
 	h.fn = fn
+	h.b.newModule = wasm.NewHostModule
 	return h
 }
 
@@ -317,7 +321,7 @@ func (b *hostModuleBuilder) NewFunctionBuilder() HostFunctionBuilder {
 
 // Compile implements HostModuleBuilder.Compile
 func (b *hostModuleBuilder) Compile(ctx context.Context) (CompiledModule, error) {
-	module, err := wasm.NewHostModule(b.moduleName, b.exportNames, b.nameToHostFunc, b.r.enabledFeatures)
+	module, err := b.newModule(b.moduleName, b.exportNames, b.nameToHostFunc, b.r.enabledFeatures)
 	if err != nil {
 		return nil, err
 	} else if err = module.Validate(b.r.enabledFeatures); err != nil {
