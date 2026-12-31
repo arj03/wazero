@@ -389,7 +389,7 @@ func (b *builder) InsertInstruction(instr *Instruction) {
 
 	resultTypesFn := instructionReturnTypes[instr.opcode]
 	if resultTypesFn == nil {
-		panic("TODO: " + instr.Format(b))
+		panic("TODO: " + instr.opcode.String())
 	}
 
 	t1, ts := resultTypesFn(b, instr)
