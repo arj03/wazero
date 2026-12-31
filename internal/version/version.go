@@ -8,7 +8,7 @@ import (
 // Default is the default version value used when none was found.
 const Default = "dev"
 
-// version holds the current version from the go.mod of downstream users or set by ldflag for wazero CLI.
+// version is set by ldflag for wazero CLI, and otherwise empty.
 var version string
 
 // GetWazeroVersion returns the current version of wazero either in the go.mod or set by ldflag for wazero CLI.
@@ -20,12 +20,10 @@ var version string
 //
 // Note: this is tested in ./testdata/main_test.go with a separate go.mod to pretend as the wazero user.
 func GetWazeroVersion() string {
-	return version
-}
-
-func init() {
+	// Worked out on request rather than in init, which would link the build info parser everywhere.
+	version := version
 	if len(version) != 0 {
-		return
+		return version
 	}
 
 	info, ok := debug.ReadBuildInfo()
@@ -45,6 +43,7 @@ func init() {
 	if versionMissing(version) {
 		version = Default // don't return parens
 	}
+	return version
 }
 
 func versionMissing(ret string) bool {

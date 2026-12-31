@@ -24,6 +24,24 @@ import (
 
 var crc = crc32.MakeTable(crc32.Castagnoli)
 
+// moduleCache keeps compiled modules outside the process. The engine reaches it only through this
+// interface, so that only a program that calls NewFileCache links the serializer.
+type moduleCache interface {
+	add(module *wasm.Module, cm *compiledModule) error
+	get(module *wasm.Module) (cm *compiledModule, hit bool, err error)
+}
+
+// fileCache implements moduleCache over a filecache.Cache.
+type fileCache struct {
+	filecache.Cache
+	wazeroVersion string
+}
+
+// NewFileCache returns the cache for NewEngine that keeps compiled modules in files.
+func NewFileCache(files filecache.Cache, wazeroVersion string) filecache.Cache {
+	return &fileCache{Cache: files, wazeroVersion: wazeroVersion}
+}
+
 // fileCacheKey returns a key for the file cache.
 // In order to avoid collisions with the existing compiler, we do not use m.ID directly,
 // but instead we rehash it with magic.
@@ -45,7 +63,7 @@ func fileCacheKey(m *wasm.Module) (ret filecache.Key) {
 func (e *engine) addCompiledModule(module *wasm.Module, cm *compiledModule) (c *compiledModule, err error) {
 	c = e.addCompiledModuleToMemory(module, cm)
 	if !module.IsHostModule && e.fileCache != nil {
-		err = e.addCompiledModuleToCache(module, c)
+		err = e.fileCache.add(module, c)
 	}
 	return
 }
@@ -55,7 +73,10 @@ func (e *engine) getCompiledModule(module *wasm.Module, listeners []experimental
 	if ok {
 		return
 	}
-	cm, ok, err = e.getCompiledModuleFromCache(module)
+	if e.fileCache == nil || module.IsHostModule {
+		return
+	}
+	cm, ok, err = e.fileCache.get(module)
 	if ok {
 		cm.parent = e
 		cm.module = module
@@ -113,22 +134,14 @@ func (e *engine) getCompiledModuleFromMemory(module *wasm.Module, increaseRefCou
 	return
 }
 
-func (e *engine) addCompiledModuleToCache(module *wasm.Module, cm *compiledModule) (err error) {
-	if e.fileCache == nil || module.IsHostModule {
-		return
-	}
-	err = e.fileCache.Add(fileCacheKey(module), serializeCompiledModule(e.wazeroVersion, cm))
-	return
+func (c *fileCache) add(module *wasm.Module, cm *compiledModule) error {
+	return c.Add(fileCacheKey(module), serializeCompiledModule(c.wazeroVersion, cm))
 }
 
-func (e *engine) getCompiledModuleFromCache(module *wasm.Module) (cm *compiledModule, hit bool, err error) {
-	if e.fileCache == nil || module.IsHostModule {
-		return
-	}
-
+func (c *fileCache) get(module *wasm.Module) (cm *compiledModule, hit bool, err error) {
 	// Check if the entries exist in the external cache.
 	var cached io.ReadCloser
-	cached, hit, err = e.fileCache.Get(fileCacheKey(module))
+	cached, hit, err = c.Get(fileCacheKey(module))
 	if !hit || err != nil {
 		return
 	}
@@ -137,12 +150,12 @@ func (e *engine) getCompiledModuleFromCache(module *wasm.Module) (cm *compiledMo
 	// We retrieve *code structures from `cached`.
 	var staleCache bool
 	// Note: cached.Close is ensured to be called in deserializeCodes.
-	cm, staleCache, err = deserializeCompiledModule(e.wazeroVersion, cached)
+	cm, staleCache, err = deserializeCompiledModule(c.wazeroVersion, cached)
 	if err != nil {
 		hit = false
 		return
 	} else if staleCache {
-		return nil, false, e.fileCache.Delete(fileCacheKey(module))
+		return nil, false, c.Delete(fileCacheKey(module))
 	}
 	return
 }

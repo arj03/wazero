@@ -20,7 +20,6 @@ import (
 	"github.com/tetratelabs/wazero/internal/engine/wazevo/wazevoapi"
 	"github.com/tetratelabs/wazero/internal/filecache"
 	"github.com/tetratelabs/wazero/internal/platform"
-	"github.com/tetratelabs/wazero/internal/version"
 	"github.com/tetratelabs/wazero/internal/wasm"
 )
 
@@ -31,8 +30,7 @@ type (
 	}
 	// engine implements wasm.Engine.
 	engine struct {
-		wazeroVersion   string
-		fileCache       filecache.Cache
+		fileCache       moduleCache // nil without a cache directory
 		compiledModules map[wasm.ModuleID]*compiledModuleWithCount
 		// sortedCompiledModules is a list of compiled modules sorted by the initial address of the executable.
 		sortedCompiledModules []*compiledModule
@@ -126,7 +124,7 @@ type sourceMap struct {
 
 var _ wasm.Engine = (*engine)(nil)
 
-// NewEngine returns the implementation of wasm.Engine.
+// NewEngine returns the implementation of wasm.Engine. fc is nil or comes from NewFileCache.
 func NewEngine(ctx context.Context, _ api.CoreFeatures, fc filecache.Cache) wasm.Engine {
 	machine := newMachine()
 	be := backend.NewCompiler(ctx, machine, ssa.NewBuilder())
@@ -135,8 +133,9 @@ func NewEngine(ctx context.Context, _ api.CoreFeatures, fc filecache.Cache) wasm
 		setFinalizer:    runtime.SetFinalizer,
 		machine:         machine,
 		be:              be,
-		fileCache:       fc,
-		wazeroVersion:   version.GetWazeroVersion(),
+	}
+	if fc != nil {
+		e.fileCache = fc.(moduleCache)
 	}
 	e.compileSharedFunctions()
 	return e
