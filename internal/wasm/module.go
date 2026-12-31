@@ -549,7 +549,7 @@ func (m *Module) funcDesc(sectionID SectionID, sectionIndex Index) string {
 	if exportNames == nil {
 		return fmt.Sprintf("%s[%d]", sectionIDName, sectionIndex)
 	}
-	sort.Strings(exportNames) // go map keys do not iterate consistently
+	sort.Slice(exportNames, func(i, j int) bool { return exportNames[i] < exportNames[j] }) // go map keys do not iterate consistently
 	return fmt.Sprintf("%s[%d] export[%s]", sectionIDName, sectionIndex, strings.Join(exportNames, ","))
 }
 

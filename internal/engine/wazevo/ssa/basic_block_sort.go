@@ -1,11 +1,11 @@
 package ssa
 
 import (
-	"slices"
+	"sort"
 )
 
 func sortBlocks(blocks []*basicBlock) {
-	slices.SortFunc(blocks, func(i, j *basicBlock) int {
+	compare := func(i, j *basicBlock) int {
 		jIsReturn := j.ReturnBlock()
 		iIsReturn := i.ReturnBlock()
 		if iIsReturn && jIsReturn {
@@ -28,5 +28,6 @@ func sortBlocks(blocks []*basicBlock) {
 			return -1
 		}
 		return i.rootInstr.id - j.rootInstr.id
-	})
+	}
+	sort.Slice(blocks, func(i, j int) bool { return compare(blocks[i], blocks[j]) < 0 })
 }

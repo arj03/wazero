@@ -106,6 +106,9 @@ func (c *Context) FS() *FSContext {
 // RandSource is a source of random bytes and defaults to a deterministic source.
 // see wazero.ModuleConfig WithRandSource
 func (c *Context) RandSource() io.Reader {
+	if c.randSource == nil {
+		c.randSource = platform.NewFakeRandSource()
+	}
 	return c.randSource
 }
 
@@ -148,11 +151,7 @@ func NewContext(
 		return nil, fmt.Errorf("environ invalid: %w", err)
 	}
 
-	if randSource == nil {
-		sysCtx.randSource = platform.NewFakeRandSource()
-	} else {
-		sysCtx.randSource = randSource
-	}
+	sysCtx.randSource = randSource // RandSource answers for a nil one.
 
 	if walltime != nil {
 		if clockResolutionInvalid(walltimeResolution) {
