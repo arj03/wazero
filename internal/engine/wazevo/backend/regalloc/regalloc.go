@@ -215,6 +215,7 @@ func resetVrState[I Instr, B Block[I], F Function[I, B]](vs *vrState[I, B, F]) {
 	vs.spilled = false
 	vs.lastUse = -1
 	vs.uses = 0
+	vs.usedAt, vs.usedIn = -1, -1
 	vs.lastUseUpdatedAtBlockID = -1
 	vs.lca = nilBlk
 	vs.isPhi = false
