@@ -1,0 +1,40 @@
+# Runs the tests on native arm64. The other workflows only trigger on the main branch.
+name: arm64
+on:
+  push:
+    branches: [inline-termination-check]
+    paths-ignore:
+      - '**/*.md'
+      - 'site/**'
+      - 'netlify.toml'
+  workflow_dispatch:
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: ${{ github.ref }}-${{ github.workflow }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false  # failures can be OS specific
+      matrix:
+        os: [ubuntu-24.04-arm, macos-26]
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: "1.26"
+
+      - run: make test go_test_options='-timeout 20m'
+
+      # -race is really slow without -short. Run it even if the tests above failed.
+      - run: make test go_test_options='-timeout 20m -race -short'
+        if: ${{ !cancelled() }}
