@@ -1,7 +1,7 @@
 module github.com/tetratelabs/wazero
 
-// Floor Go version of wazero (current - 1)
-go 1.25.0
+// The same Go version as seedkernel, which builds this fork. Upstream wazero supports older ones.
+go 1.27.5
 
 // All the beta tags are retracted and replaced with "pre" to prevent users
 // from accidentally upgrading into the broken beta 1.
